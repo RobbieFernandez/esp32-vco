@@ -17,7 +17,7 @@ WAVES_H_TEMPLATE="""
 
 #define LUT_BITS {lut_bits}
 
-const int16_t SINE_WAVE[{wave_size}];
+extern const int16_t SINE_WAVE[{wave_size}];
 
 #endif
 """

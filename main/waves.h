@@ -8,6 +8,6 @@
 
 #define LUT_BITS 16
 
-const int16_t SINE_WAVE[65536];
+extern const int16_t SINE_WAVE[65536];
 
 #endif
