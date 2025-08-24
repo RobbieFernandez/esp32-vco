@@ -39,9 +39,6 @@ void audio_buffer_task(void *vParameters) {
         // TODO - Read current input state to determine target freq, wave, bit depth, sample rate etc. 
         if (xQueueReceive(input->task_queue, &event, ( TickType_t ) 10) == pdPASS) {
             // Begin filling the DMA buffer.
-            // TODO: Check these assumptions:
-            //      - We are just writing raw samples and don't need to consider the actual i2s format 
-            //      - The event.size property refers to the number of samples of the configured bit width
             size_t num_samples = event.buf_size / 2; // 1 16-bit sample for every 2 bytes
             uint16_t *dma_buf = event.dma_buf;
             for (int i=0; i<num_samples; i++) {
