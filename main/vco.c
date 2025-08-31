@@ -15,41 +15,10 @@ typedef struct AudioBufferEvent {
     size_t buf_size;
 } AudioBufferEvent;
 
-typedef struct AudioBufferTaskInput {
-    QueueHandle_t task_queue;
-} AudioBufferTaskInput;
-
 typedef struct I2SHandlerContext {
     QueueHandle_t audio_buffer_task_queue;
 } I2SHandlerContext;
 
-
-void audio_buffer_task(void *vParameters) {
-    printf("Start audio buffer task\n");
-    AudioBufferTaskInput *input = (AudioBufferTaskInput*) vParameters;
-
-    // Initialize the phase accumulator 
-    PhaseAccumulator phase_acc;
-    phase_accumulator_set_frequency(&phase_acc, 261.63, SAMPLE_RATE); // Hardcode middle C for now 
-
-    // Wait on the queue to be informed that the task is ready
-    // This will happen whenever a DMA buffer is ready to be filled
-    AudioBufferEvent event;
-    while (1) {
-        // TODO - Read current input state to determine target freq, wave, bit depth, sample rate etc. 
-        if (xQueueReceive(input->task_queue, &event, ( TickType_t ) 10) == pdPASS) {
-            // Begin filling the DMA buffer.
-            size_t num_samples = event.buf_size / 2; // 1 16-bit sample for every 2 bytes
-            uint16_t *dma_buf = event.dma_buf;
-            for (int i=0; i<num_samples; i++) {
-                // TODO - Apply bit-depth and sample-rate reduction first.
-                dma_buf[i] = phase_accumulator_next_sample(&phase_acc, SINE_WAVE);
-            }
-        } else {
-            printf("Error receiving from queue\n");
-        }
-    }
-}
 
 
 bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
@@ -67,18 +36,10 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
 
 void app_main(void) {
     printf("Starting\n");
-    // Create queue for communication between ISR and buffer task 
-    QueueHandle_t buffer_event_queue = xQueueCreate(10 /* TODO - Consider this value */, sizeof(AudioBufferEvent));
-    if (buffer_event_queue == NULL) {
+    // Create queue for tasks to pass events back  
+    QueueHandle_t event_queue = xQueueCreate(10 /* TODO - Consider this value */, sizeof(AudioBufferEvent));
+    if (event_queue == NULL) {
         printf("Failed creating audio buffer event queue\n");
-        return;
-    }
-
-    // Start up task to handle filling the audio buffer 
-    AudioBufferTaskInput task_input = {.task_queue=buffer_event_queue};
-    TaskHandle_t audio_buffer_task_handle;
-    if (xTaskCreate(audio_buffer_task, "AUDIO_BUFFER", 10*configMINIMAL_STACK_SIZE, &task_input, 1, &audio_buffer_task_handle) != pdPASS) {
-        printf("Failed creating audio buffer task\n");
         return;
     }
 
@@ -110,7 +71,7 @@ void app_main(void) {
 
     // Setup I2S callback 
     printf("Register I2S callback\n");
-    I2SHandlerContext handler_ctx = {.audio_buffer_task_queue=buffer_event_queue};
+    I2SHandlerContext handler_ctx = {.audio_buffer_task_queue=event_queue};
     i2s_event_callbacks_t cb = {.on_sent=i2s_sent_handler};
     if (i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx) != ESP_OK) {
         printf("Failed to register callback\n");
@@ -122,9 +83,25 @@ void app_main(void) {
     i2s_channel_init_std_mode(tx_handle, &std_cfg);
     i2s_channel_enable(tx_handle);
 
-    // Loop while it runs :) 
-    printf("Entering loop...\n");
+    // Begin event processing 
+    // Initialize the phase accumulator 
+    printf("Begin event processing\n");
+    PhaseAccumulator phase_acc;
+    phase_accumulator_set_frequency(&phase_acc, 261.63, SAMPLE_RATE); // Hardcode middle C for now 
+
+    AudioBufferEvent event;
     while (1) {
-        vTaskDelay(500 / portTICK_PERIOD_MS);
+        // TODO - Read current input state to determine target freq, wave, bit depth, sample rate etc. 
+        if (xQueueReceive(event_queue, &event, ( TickType_t ) 10) == pdPASS) {
+            // Begin filling the DMA buffer.
+            size_t num_samples = event.buf_size / 2; // 1 16-bit sample for every 2 bytes
+            uint16_t *dma_buf = event.dma_buf;
+            for (int i=0; i<num_samples; i++) {
+                // TODO - Apply bit-depth and sample-rate reduction first.
+                dma_buf[i] = phase_accumulator_next_sample(&phase_acc, SINE_WAVE);
+            }
+        } else {
+            printf("Error receiving from queue\n");
+        }
     }
 }
