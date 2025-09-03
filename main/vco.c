@@ -7,8 +7,10 @@
 #include "pins.h"
 #include "phase_accumulator.h"
 #include "waves.h"
+#include "inputs.h"
 
 #define SAMPLE_RATE 44100 // Sample at 44.1Khz 
+#define QUEUE_SIZE 10 
 
 typedef struct AudioBufferEvent {
     uint16_t* dma_buf;
@@ -16,10 +18,8 @@ typedef struct AudioBufferEvent {
 } AudioBufferEvent;
 
 typedef struct I2SHandlerContext {
-    QueueHandle_t audio_buffer_task_queue;
+    QueueHandle_t event_queue;
 } I2SHandlerContext;
-
-
 
 bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
     I2SHandlerContext *context = (I2SHandlerContext*)user_ctx;
@@ -30,14 +30,14 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
         .buf_size=event->size
     };
     BaseType_t higher_pri_task_woken;
-    xQueueSendToBackFromISR(context->audio_buffer_task_queue, &task_event, &higher_pri_task_woken);
+    xQueueSendToBackFromISR(context->event_queue, &task_event, &higher_pri_task_woken);
     return higher_pri_task_woken == pdTRUE;
 }
 
 void app_main(void) {
     printf("Starting\n");
     // Create queue for tasks to pass events back  
-    QueueHandle_t event_queue = xQueueCreate(10 /* TODO - Consider this value */, sizeof(AudioBufferEvent));
+    QueueHandle_t event_queue = xQueueCreate(QUEUE_SIZE, sizeof(AudioBufferEvent));
     if (event_queue == NULL) {
         printf("Failed creating audio buffer event queue\n");
         return;
@@ -71,7 +71,7 @@ void app_main(void) {
 
     // Setup I2S callback 
     printf("Register I2S callback\n");
-    I2SHandlerContext handler_ctx = {.audio_buffer_task_queue=event_queue};
+    I2SHandlerContext handler_ctx = {.event_queue=event_queue};
     i2s_event_callbacks_t cb = {.on_sent=i2s_sent_handler};
     if (i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx) != ESP_OK) {
         printf("Failed to register callback\n");
@@ -82,6 +82,10 @@ void app_main(void) {
     printf("Enable I2S\n");
     i2s_channel_init_std_mode(tx_handle, &std_cfg);
     i2s_channel_enable(tx_handle);
+
+    // Start input processing task
+    InputProcessor input_processor;
+    start_input_processing(event_queue, &input_processor);
 
     // Begin event processing 
     // Initialize the phase accumulator 
