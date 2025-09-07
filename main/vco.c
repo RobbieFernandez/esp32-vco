@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <math.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <driver/i2s_std.h>
@@ -9,18 +10,15 @@
 #include "phase_accumulator.h"
 #include "waves.h"
 #include "inputs.h"
+#include "events.h"
 
 #define SAMPLE_RATE 44100 // Sample at 44.1Khz 
 #define QUEUE_SIZE 10 
+#define MIDDLE_C 261.63
 
 #define LOG_TAG "vco"
 
-typedef struct AudioBufferEvent {
-    uint16_t* dma_buf;
-    size_t buf_size;
-} AudioBufferEvent;
-
-typedef struct I2SHandlerContext {
+typedef struct {
     QueueHandle_t event_queue;
 } I2SHandlerContext;
 
@@ -28,19 +26,42 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
     I2SHandlerContext *context = (I2SHandlerContext*)user_ctx;
 
     // Send event on queue for the audio buffer task to process.
-    AudioBufferEvent task_event = {
-        .dma_buf=(uint16_t*)event->dma_buf,
-        .buf_size=event->size
+    Event buf_ready_ev = {
+        .tag=EV_AUDIO_BUF_READY,
+        .audio_buf_ready={
+            .buf_size=event->size,
+            .dma_buf=(uint16_t*)event->dma_buf,
+        }
     };
     BaseType_t higher_pri_task_woken;
-    xQueueSendToBackFromISR(context->event_queue, &task_event, &higher_pri_task_woken);
+    xQueueSendToBackFromISR(context->event_queue, &buf_ready_ev, &higher_pri_task_woken);
     return higher_pri_task_woken == pdTRUE;
+}
+
+float map_voltage_to_freq(float voltage) {
+    float multiplier = powf(2, voltage);
+    return MIDDLE_C * multiplier;
+}
+
+void handle_audio_buf_ready(AudioBufferReadyEvent *event, PhaseAccumulator *pa, InputState *input_state) {
+    // Determine target frequency from input CV
+    float pitch_cv = input_state->frequency_cv + input_state->frequency_offset;
+    float freq = map_voltage_to_freq(pitch_cv);
+    phase_accumulator_set_frequency(pa, freq, SAMPLE_RATE);
+
+    // Begin filling the DMA buffer.
+    size_t num_samples = event->buf_size / 2; // 1 16-bit sample for every 2 bytes
+    uint16_t *dma_buf = event->dma_buf;
+    for (int i=0; i<num_samples; i++) {
+        // TODO - Apply bit-depth and sample-rate reduction first.
+        dma_buf[i] = phase_accumulator_next_sample(pa, SINE_WAVE);
+    }
 }
 
 void app_main(void) {
     ESP_LOGI(LOG_TAG, "Starting\n");
     // Create queue for tasks to pass events back  
-    QueueHandle_t event_queue = xQueueCreate(QUEUE_SIZE, sizeof(AudioBufferEvent));
+    QueueHandle_t event_queue = xQueueCreate(QUEUE_SIZE, sizeof(Event));
     if (event_queue == NULL) {
         ESP_LOGE(LOG_TAG, "Failed creating audio buffer event queue\n");
         return;
@@ -88,19 +109,25 @@ void app_main(void) {
     // Initialize the phase accumulator 
     ESP_LOGI(LOG_TAG, "Begin event processing\n");
     PhaseAccumulator phase_acc;
-    phase_accumulator_set_frequency(&phase_acc, 261.63, SAMPLE_RATE); // Hardcode middle C for now 
+    InputState input_state = {
+        .frequency_cv = 0,
+        .frequency_offset = 0,
+    };
 
-    AudioBufferEvent event;
+    Event event;
     while (1) {
         // TODO - Read current input state to determine target freq, wave, bit depth, sample rate etc. 
         if (xQueueReceive(event_queue, &event, ( TickType_t ) 10) == pdPASS) {
-            // Begin filling the DMA buffer.
-            size_t num_samples = event.buf_size / 2; // 1 16-bit sample for every 2 bytes
-            uint16_t *dma_buf = event.dma_buf;
-            for (int i=0; i<num_samples; i++) {
-                // TODO - Apply bit-depth and sample-rate reduction first.
-                dma_buf[i] = phase_accumulator_next_sample(&phase_acc, SINE_WAVE);
+            switch (event.tag) {
+                case EV_AUDIO_BUF_READY:
+                    handle_audio_buf_ready(&event.audio_buf_ready, &phase_acc, &input_state);
+                    break;
+                case EV_PARAM_READ:
+                    ParameterReadEvent *param_ev = &event.param_read;
+                    apply_parameter(&input_state, param_ev->param, param_ev->voltage);
+                    break; 
             }
+
         } else {
             ESP_LOGE(LOG_TAG, "Error receiving from queue\n");
         }

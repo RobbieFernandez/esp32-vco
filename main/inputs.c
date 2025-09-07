@@ -5,6 +5,7 @@
 
 #include "inputs.h"
 #include "pins.h"
+#include "events.h"
 
 #define ADC_ADDR 0b1001000
 
@@ -42,6 +43,13 @@
 #define TX_TIMEOUT_MS 20
 
 const char* LOG_TAG = "input";
+
+typedef struct {
+    InputProcessor *input_processor;
+    QueueHandle_t event_queue;
+} InputProcessTaskParams;
+
+InputProcessTaskParams global_task_params;
 
 void ring_buffer_push(RingBuffer *ring_buf, int16_t data) {
     ring_buf->data[ring_buf->current_index] = data;
@@ -125,7 +133,8 @@ void conversion_ready_isr(void *args) {
 
 void input_processing_task(void *parameters) {
     ESP_LOGI(LOG_TAG, "Begin input processing\n");
-    InputProcessor *input_processor = (InputProcessor*)parameters;
+    InputProcessTaskParams *input = (InputProcessTaskParams*)parameters;
+    InputProcessor *input_processor = input->input_processor;
 
     // Set up GPIO alert pin 
     ESP_ERROR_CHECK(gpio_input_enable(ADC_READY));
@@ -165,9 +174,18 @@ void input_processing_task(void *parameters) {
         // Print for debugging for now 
         ESP_LOGD(LOG_TAG, "Read sample: %f V\n", voltage);
 
-
-        // TODO - Use ring buffer for multisampling. Cycle through multiplexed inputs
-        //        Publish on queue for audio task to consume
+        // Push event for processing in audio task 
+        // TODO - Multiplex all parameters 
+        Event param_ev = {
+            .tag=EV_PARAM_READ,
+            .param_read={
+                .param=PARAM_FREQ_CV,
+                .voltage=voltage,
+            },
+        };
+        if (xQueueSendToBack(input->event_queue, &param_ev, 50 / portTICK_PERIOD_MS) != pdPASS) {
+            ESP_LOGE(LOG_TAG, "event queue full\n");
+        }
     }
 }
 
@@ -182,5 +200,18 @@ void start_input_processing(QueueHandle_t event_queue, InputProcessor *input_pro
     configure_adc(input_processor);
 
     // Begin processing input  
-    xTaskCreate(input_processing_task, "INPUT_PROCESSOR", 10*configMINIMAL_STACK_SIZE, input_processor, 1, NULL);
+    global_task_params.event_queue = event_queue;
+    global_task_params.input_processor = input_processor;
+    xTaskCreate(input_processing_task, "INPUT_PROCESSOR", 10*configMINIMAL_STACK_SIZE, &global_task_params, 1, NULL);
+}
+
+void apply_parameter(InputState  *state, Parameter param, float value) {
+    switch (param) {
+        case PARAM_FREQ_CV:
+            state->frequency_cv = value;
+            break;
+        case PARAM_FREQ_OFFSET:
+            state->frequency_offset = value;
+            break;
+    }
 }
