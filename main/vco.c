@@ -3,6 +3,7 @@
 #include <freertos/queue.h>
 #include <driver/i2s_std.h>
 #include <driver/i2s_common.h>
+#include <esp_log.h>
 
 #include "pins.h"
 #include "phase_accumulator.h"
@@ -11,6 +12,8 @@
 
 #define SAMPLE_RATE 44100 // Sample at 44.1Khz 
 #define QUEUE_SIZE 10 
+
+#define LOG_TAG "vco"
 
 typedef struct AudioBufferEvent {
     uint16_t* dma_buf;
@@ -35,22 +38,19 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
 }
 
 void app_main(void) {
-    printf("Starting\n");
+    ESP_LOGI(LOG_TAG, "Starting\n");
     // Create queue for tasks to pass events back  
     QueueHandle_t event_queue = xQueueCreate(QUEUE_SIZE, sizeof(AudioBufferEvent));
     if (event_queue == NULL) {
-        printf("Failed creating audio buffer event queue\n");
+        ESP_LOGE(LOG_TAG, "Failed creating audio buffer event queue\n");
         return;
     }
 
     // Setup the I2S peripheral 
-    printf("Configuring I2S\n");
+    ESP_LOGI(LOG_TAG, "Configuring I2S\n");
     i2s_chan_handle_t tx_handle;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
-    if (i2s_new_channel(&chan_cfg, &tx_handle, NULL) != ESP_OK) {
-        printf("Error creating i2s channel\n");
-        return;
-    }
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, NULL));
 
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
@@ -70,16 +70,13 @@ void app_main(void) {
     };
 
     // Setup I2S callback 
-    printf("Register I2S callback\n");
+    ESP_LOGI(LOG_TAG, "Register I2S callback\n");
     I2SHandlerContext handler_ctx = {.event_queue=event_queue};
     i2s_event_callbacks_t cb = {.on_sent=i2s_sent_handler};
-    if (i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx) != ESP_OK) {
-        printf("Failed to register callback\n");
-        return;
-    };
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx));
 
     // Start I2S
-    printf("Enable I2S\n");
+    ESP_LOGI(LOG_TAG, "Enable I2S\n");
     i2s_channel_init_std_mode(tx_handle, &std_cfg);
     i2s_channel_enable(tx_handle);
 
@@ -89,7 +86,7 @@ void app_main(void) {
 
     // Begin event processing 
     // Initialize the phase accumulator 
-    printf("Begin event processing\n");
+    ESP_LOGI(LOG_TAG, "Begin event processing\n");
     PhaseAccumulator phase_acc;
     phase_accumulator_set_frequency(&phase_acc, 261.63, SAMPLE_RATE); // Hardcode middle C for now 
 
@@ -105,7 +102,7 @@ void app_main(void) {
                 dma_buf[i] = phase_accumulator_next_sample(&phase_acc, SINE_WAVE);
             }
         } else {
-            printf("Error receiving from queue\n");
+            ESP_LOGE(LOG_TAG, "Error receiving from queue\n");
         }
     }
 }

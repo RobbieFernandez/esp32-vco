@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <driver/i2c_master.h>
 #include <driver/gpio.h>
+#include <esp_log.h>
 
 #include "inputs.h"
 #include "pins.h"
@@ -40,6 +41,8 @@
 
 #define TX_TIMEOUT_MS 20
 
+const char* LOG_TAG = "input";
+
 void ring_buffer_push(RingBuffer *ring_buf, int16_t data) {
     ring_buf->data[ring_buf->current_index] = data;
     ring_buf->current_index = (ring_buf->current_index + 1) % RING_BUFFER_SIZE;
@@ -63,7 +66,7 @@ uint16_t read_from_register(InputProcessor *input_processor, uint8_t reg) {
 }
 
 void configure_adc(InputProcessor *input_processor) {
-    printf("Configure ADC\n");
+    ESP_LOGI(LOG_TAG, "Configure ADC\n");
     // Set high threshold negative and low threshold positive to enable ready pin 
     write_to_register(input_processor, REG_HI, -1, 0);
     write_to_register(input_processor, REG_LO, 0, 0);
@@ -121,7 +124,7 @@ void conversion_ready_isr(void *args) {
 }
 
 void input_processing_task(void *parameters) {
-    printf("Begin input processing\n");
+    ESP_LOGI(LOG_TAG, "Begin input processing\n");
     InputProcessor *input_processor = (InputProcessor*)parameters;
 
     // Set up GPIO alert pin 
@@ -142,9 +145,7 @@ void input_processing_task(void *parameters) {
 
     while (true) {
         // Block until ISR notifies conversion is ready 
-        // printf("Wait for interrupt\n");
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        // printf("Conversion ready\n");
 
         // Read conversion from peripheral
         int16_t sample = read_adc_sample(input_processor);
@@ -162,7 +163,7 @@ void input_processing_task(void *parameters) {
         float voltage = normalized * 6.144; 
 
         // Print for debugging for now 
-        printf("Read sample: %f V\n", voltage);
+        ESP_LOGD(LOG_TAG, "Read sample: %f V\n", voltage);
 
 
         // TODO - Use ring buffer for multisampling. Cycle through multiplexed inputs
