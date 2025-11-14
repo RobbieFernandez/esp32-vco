@@ -8,8 +8,8 @@
 
 // Indicates the audio dma buffer is ready to be filled 
 typedef struct {
-    uint16_t* dma_buf;
-    size_t buf_size;
+    int16_t* dma_buf;
+    size_t num_samples;
 } AudioBufferReadyEvent;
 
 // ParameterReadEvent contains value of an input parameter that was just read 

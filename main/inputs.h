@@ -5,7 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 
-#define RING_BUFFER_SIZE 256 
+#define RING_BUFFER_SIZE 16 
 
 typedef struct InputProcessor {
     i2c_master_bus_handle_t bus_handle;

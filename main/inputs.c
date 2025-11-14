@@ -42,6 +42,8 @@
 
 #define TX_TIMEOUT_MS 20
 
+#define ADC_MAX_VOLTAGE (6.144)
+
 const char* LOG_TAG = "input";
 
 typedef struct {
@@ -169,7 +171,7 @@ void input_processing_task(void *parameters) {
 
         // Convert to Voltage
         float normalized = (float)smooth / INT16_MAX;
-        float voltage = normalized * 6.144; 
+        float voltage = normalized * ADC_MAX_VOLTAGE - (ADC_MAX_VOLTAGE / 2); 
 
         // Print for debugging for now 
         ESP_LOGD(LOG_TAG, "Read sample: %f V\n", voltage);

@@ -29,8 +29,8 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
     Event buf_ready_ev = {
         .tag=EV_AUDIO_BUF_READY,
         .audio_buf_ready={
-            .buf_size=event->size,
-            .dma_buf=(uint16_t*)event->dma_buf,
+            .num_samples=event->size / 2,
+            .dma_buf=(int16_t*)event->dma_buf,
         }
     };
     BaseType_t higher_pri_task_woken;
@@ -50,9 +50,8 @@ void handle_audio_buf_ready(AudioBufferReadyEvent *event, PhaseAccumulator *pa, 
     phase_accumulator_set_frequency(pa, freq, SAMPLE_RATE);
 
     // Begin filling the DMA buffer.
-    size_t num_samples = event->buf_size / 2; // 1 16-bit sample for every 2 bytes
-    uint16_t *dma_buf = event->dma_buf;
-    for (int i=0; i<num_samples; i++) {
+    int16_t *dma_buf = event->dma_buf;
+    for (int i=0; i<event->num_samples; i++) {
         // TODO - Apply bit-depth and sample-rate reduction first.
         dma_buf[i] = phase_accumulator_next_sample(pa, SINE_WAVE);
     }
@@ -75,7 +74,7 @@ void app_main(void) {
 
     i2s_std_config_t std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO), // TODO - Use stereo mode to have 2 different wave shape outputs 
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO), // TODO - Use stereo mode to have 2 different wave shape outputs 
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED, 
             .bclk = I2S_PIN_BCLK,
@@ -98,8 +97,7 @@ void app_main(void) {
 
     // Start I2S
     ESP_LOGI(LOG_TAG, "Enable I2S\n");
-    i2s_channel_init_std_mode(tx_handle, &std_cfg);
-    i2s_channel_enable(tx_handle);
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
 
     // Start input processing task
     InputProcessor input_processor;
