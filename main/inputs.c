@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <assert.h>
 #include <driver/i2c_master.h>
 #include <driver/gpio.h>
 #include <esp_log.h>
@@ -14,37 +15,15 @@
 #define REG_LO 2 // Low threshold register
 #define REG_HI 3  // High threshold register 
 
-// Alert ready after 1 conversion
-#define COMP_QUEUE 0 
-// Alert active high 
-#define COMP_POL 0b100
-// Data rate 860 SPS
-#define DR 0b111
-// Build LSB of config 
-#define DEFAULT_CFG_LSB ( \
-    (COMP_QUEUE) | \
-    (COMP_POL << 3) | \
-    (DR << 5) \
-)
-
-// Continuous mode
-#define MODE 0 
-// PGA Full range +/- 6.44 V
-#define PGA 0 
-// Compare A0 to GND
-#define MUX  0b100
-
-#define DEFAULT_CFG_MSB ( \
-    (MODE) | \
-    (PGA << 1) | \
-    (MUX << 4) \
-)
-
 #define TX_TIMEOUT_MS 20
 
 #define ADC_MAX_VOLTAGE (6.144)
 
 const char* LOG_TAG = "input";
+
+// Global input state that the task will update 
+InputState GLOBAL_INPUT_STATE;
+SemaphoreHandle_t GLOBAL_INPUT_MUTEX;
 
 typedef struct {
     InputProcessor *input_processor;
@@ -81,8 +60,23 @@ void configure_adc(InputProcessor *input_processor) {
     write_to_register(input_processor, REG_HI, -1, 0);
     write_to_register(input_processor, REG_LO, 0, 0);
 
-    // Setup config 
-    write_to_register(input_processor, REG_CONF, DEFAULT_CFG_MSB, DEFAULT_CFG_LSB);
+    // Struct holding the ADC config 
+    AdcConfig adc_conf = {
+        .multiplexer=ADC_MUX_A0_TO_GND,
+        .pga=ADC_PGA_FULL,
+        .mode=ADC_MODE_CONTINUOUS,
+        .data_rate=ADC_DATA_RATE_860,
+        .comparator_polarity=ADC_COMPARATOR_ALERT_ACTIVE_HIGH,
+        .comparator_queue=ADC_COMPARATOR_QUEUE_1,
+    };
+
+    // Copy struct to 2 bytes for writing to register 
+    static_assert(sizeof(AdcConfig) == 2);
+    uint8_t bytes[2];
+    memcpy(bytes, &adc_conf, 16);
+
+    // Setup config
+    write_to_register(input_processor, REG_CONF, bytes[1], bytes[0]);
 }
 
 int16_t read_adc_sample(InputProcessor *input_processor) {
@@ -153,6 +147,8 @@ void input_processing_task(void *parameters) {
     RingBuffer ring_buf = {
         .current_index=0,
     };
+    
+    // TODO - Multiplex all parameters 
 
     while (true) {
         // Block until ISR notifies conversion is ready 
@@ -176,17 +172,12 @@ void input_processing_task(void *parameters) {
         // Print for debugging for now 
         ESP_LOGD(LOG_TAG, "Read sample: %f V\n", voltage);
 
-        // Push event for processing in audio task 
-        // TODO - Multiplex all parameters 
-        Event param_ev = {
-            .tag=EV_PARAM_READ,
-            .param_read={
-                .param=PARAM_FREQ_CV,
-                .voltage=voltage,
-            },
-        };
-        if (xQueueSendToBack(input->event_queue, &param_ev, 50 / portTICK_PERIOD_MS) != pdPASS) {
-            ESP_LOGE(LOG_TAG, "event queue full\n");
+        // Get the mutex to update global variable 
+        if (xSemaphoreTake(GLOBAL_INPUT_MUTEX, portMAX_DELAY) == pdTRUE) {
+            GLOBAL_INPUT_STATE.frequency_cv = voltage;
+            xSemaphoreGive(GLOBAL_INPUT_MUTEX);
+        } else {
+            ESP_LOGE(LOG_TAG, "failed to take global input mutex while updating parameters\n");
         }
     }
 }
@@ -207,13 +198,13 @@ void start_input_processing(QueueHandle_t event_queue, InputProcessor *input_pro
     xTaskCreate(input_processing_task, "INPUT_PROCESSOR", 10*configMINIMAL_STACK_SIZE, &global_task_params, 1, NULL);
 }
 
-void apply_parameter(InputState  *state, Parameter param, float value) {
-    switch (param) {
-        case PARAM_FREQ_CV:
-            state->frequency_cv = value;
-            break;
-        case PARAM_FREQ_OFFSET:
-            state->frequency_offset = value;
-            break;
+esp_err_t get_input_state(InputState *out) {
+    if (xSemaphoreTake(GLOBAL_INPUT_MUTEX, portMAX_DELAY) == pdTRUE) {
+        memcpy(out, &GLOBAL_INPUT_STATE, sizeof(InputState));
+        xSemaphoreGive(GLOBAL_INPUT_MUTEX);
+        return true;
     }
+    
+    ESP_LOGE(LOG_TAG, "failed to take global input mutex while reading parameters\n");
+    return false;
 }

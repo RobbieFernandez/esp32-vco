@@ -7,7 +7,7 @@
 #include <esp_log.h>
 
 #include "pins.h"
-#include "phase_accumulator.h"
+#include "audio.h"
 #include "waves.h"
 #include "inputs.h"
 #include "events.h"
@@ -29,32 +29,13 @@ bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *u
     Event buf_ready_ev = {
         .tag=EV_AUDIO_BUF_READY,
         .audio_buf_ready={
-            .num_samples=event->size / 2,
+            .buf_size=event->size,
             .dma_buf=(int16_t*)event->dma_buf,
         }
     };
     BaseType_t higher_pri_task_woken;
     xQueueSendToBackFromISR(context->event_queue, &buf_ready_ev, &higher_pri_task_woken);
     return higher_pri_task_woken == pdTRUE;
-}
-
-float map_voltage_to_freq(float voltage) {
-    float multiplier = powf(2, voltage);
-    return MIDDLE_C * multiplier;
-}
-
-void handle_audio_buf_ready(AudioBufferReadyEvent *event, PhaseAccumulator *pa, InputState *input_state) {
-    // Determine target frequency from input CV
-    float pitch_cv = input_state->frequency_cv + input_state->frequency_offset;
-    float freq = map_voltage_to_freq(pitch_cv);
-    phase_accumulator_set_frequency(pa, freq, SAMPLE_RATE);
-
-    // Begin filling the DMA buffer.
-    int16_t *dma_buf = event->dma_buf;
-    for (int i=0; i<event->num_samples; i++) {
-        // TODO - Apply bit-depth and sample-rate reduction first.
-        dma_buf[i] = phase_accumulator_next_sample(pa, SINE_WAVE);
-    }
 }
 
 void app_main(void) {
@@ -106,11 +87,10 @@ void app_main(void) {
     // Begin event processing 
     // Initialize the phase accumulator 
     ESP_LOGI(LOG_TAG, "Begin event processing\n");
-    PhaseAccumulator phase_acc;
-    InputState input_state = {
-        .frequency_cv = 0,
-        .frequency_offset = 0,
-    };
+
+    AudioController audio_controller;
+    size_t dma_buffer_size = chan_cfg.dma_frame_num * std_cfg.slot_cfg.slot_mode * std_cfg.slot_cfg.slot_bit_width / 8;
+    ESP_ERROR_CHECK(audio_controller_init(&audio_controller, dma_buffer_size, SAMPLE_RATE));
 
     Event event;
     while (1) {
@@ -118,14 +98,9 @@ void app_main(void) {
         if (xQueueReceive(event_queue, &event, ( TickType_t ) 10) == pdPASS) {
             switch (event.tag) {
                 case EV_AUDIO_BUF_READY:
-                    handle_audio_buf_ready(&event.audio_buf_ready, &phase_acc, &input_state);
+                    audio_controller_update_dma(&audio_controller, event.audio_buf_ready.dma_buf, event.audio_buf_ready.buf_size);
                     break;
-                case EV_PARAM_READ:
-                    ParameterReadEvent *param_ev = &event.param_read;
-                    apply_parameter(&input_state, param_ev->param, param_ev->voltage);
-                    break; 
             }
-
         } else {
             ESP_LOGE(LOG_TAG, "Error receiving from queue\n");
         }
