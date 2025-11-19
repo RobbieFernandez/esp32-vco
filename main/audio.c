@@ -3,11 +3,35 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <driver/i2s_std.h>
+#include <driver/i2s_common.h>
+#include <esp_log.h>
 
 #include "waves.h"
 #include "inputs.h"
+#include "pins.h"
 
 #define MIDDLE_C 261.63
+#define SAMPLE_RATE 44100 // Sample at 44.1Khz 
+#define QUEUE_SIZE 10 
+
+#define LOG_TAG "audio"
+
+bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
+    I2SHandlerContext *context = (I2SHandlerContext*)user_ctx;
+
+    // Send event on queue for the audio buffer task to process.
+    AudioBufferReadyEvent ev = {
+        .buf_size=event->size,
+        .dma_buf=(int16_t*)event->dma_buf,
+    };
+
+    BaseType_t higher_pri_task_woken;
+    xQueueSendToBackFromISR(context->event_queue, &ev, &higher_pri_task_woken);
+    return higher_pri_task_woken == pdTRUE;
+}
 
 float map_voltage_to_freq(float voltage) {
     float multiplier = powf(2, voltage);
@@ -36,48 +60,99 @@ int16_t phase_accumulator_next_sample(PhaseAccumulator *pa, const int16_t *wave_
     return (int16_t)interpolated;
 }
 
-void audio_controller_fill_next_buffer(AudioController *a) {
+void fill_next_buffer(PhaseAccumulator *pa, int16_t *buffer, size_t buffer_size) {
     InputState inputs;
     get_input_state(&inputs);
 
     // Generate next block of samples.
     float pitch_cv = inputs.frequency_cv + inputs.frequency_offset;
     float freq = map_voltage_to_freq(pitch_cv);
-    phase_accumulator_set_frequency(&a->pa, freq, a->sample_rate);
+    phase_accumulator_set_frequency(pa, freq, SAMPLE_RATE);
 
-    size_t num_samples = a->buffer_size / 2;
+    size_t num_samples = buffer_size / 2;
     for (int i=0; i<num_samples; i++) {
         // TODO - Apply bit-depth and sample-rate reduction first (based on input)
-        a->buffer[i] = phase_accumulator_next_sample(&a->pa, SINE_WAVE);
+        buffer[i] = phase_accumulator_next_sample(pa, SINE_WAVE);
     }
 }
 
-esp_err_t audio_controller_init(AudioController *out, size_t buffer_size, float sample_rate) {
-    int16_t *buf = malloc(buffer_size); 
-    if (buf == NULL) {
-        return ESP_FAIL;
-    }
 
-    out->buffer = buf;
-    out->buffer_size = buffer_size;
-    out->sample_rate = sample_rate;
+size_t i2s_start(QueueHandle_t dma_ready_queue) {
+    // Setup the I2S peripheral 
+    ESP_LOGI(LOG_TAG, "Configuring I2S\n");
+    i2s_chan_handle_t tx_handle;
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, NULL));
 
-    audio_controller_fill_next_buffer(out);
-    return ESP_OK;
-};
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO), // TODO - Use stereo mode to have 2 different wave shape outputs 
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED, 
+            .bclk = I2S_PIN_BCLK,
+            .ws   = I2S_PIN_WS,
+            .dout = I2S_PIN_DOUT,
+            .din  = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv   = false,
+            },
+        },
+    };
 
-void audio_controller_destroy(AudioController *buf) {
-    free(buf->buffer);
+    // Setup I2S callback 
+    ESP_LOGI(LOG_TAG, "Register I2S callback\n");
+    I2SHandlerContext handler_ctx = {.event_queue=dma_ready_queue};
+    i2s_event_callbacks_t cb = {.on_sent=i2s_sent_handler};
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx));
+
+    // Start I2S
+    ESP_LOGI(LOG_TAG, "Enable I2S\n");
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
+
+    // Return buffer size 
+    return chan_cfg.dma_frame_num * std_cfg.slot_cfg.slot_mode * std_cfg.slot_cfg.slot_bit_width / 8;
 }
 
-void audio_controller_update_dma(AudioController *a, int16_t* dma_buf, size_t buf_size) {
-    // num_samples should always be equal to the DMA buffer size 
-    // If it isn't then something is misconfigured. 
-    assert(buf_size == a->buffer_size); 
+void audio_processor_task(void *params) {
+    AudioProcessorParameters *input = (AudioProcessorParameters *)params;
 
-    // Memcpy current sample data to DMA buffer.
-    memcpy(dma_buf, a->buffer, a->buffer_size);
+    // Buffer for next samples to send 
+    int16_t *sample_buffer = pvPortMalloc(input->buffer_size);
 
-    // Fill next buffer in preparation for next DMA transfer
-    audio_controller_fill_next_buffer(a);
+    while (true) {
+        // Generate next buffer
+        fill_next_buffer(&input->pa, sample_buffer, input->buffer_size);
+
+        // Wait for next DMA buffer to be ready. 
+        AudioBufferReadyEvent event;
+        if (xQueueReceive(input->dma_queue, &event, ( TickType_t ) 10) == pdPASS) {
+            // Sample buffer should always match DMA buffer size. 
+            // Otherwise something is misconfigured. 
+            assert(event.buf_size == input->buffer_size);
+            memcpy(event.dma_buf, sample_buffer, input->buffer_size);
+        } else {
+            ESP_LOGE(LOG_TAG, "Error receiving from queue\n");
+        }
+    }
+}
+
+void audio_processor_start() {
+    // Create queue for ISR to communicate back to task once the next DMA buffer is ready to be filled. 
+    QueueHandle_t dma_ready_queue = xQueueCreate(QUEUE_SIZE, sizeof(AudioBufferReadyEvent));
+    if (dma_ready_queue == NULL) {
+        ESP_LOGE(LOG_TAG, "Failed creating audio buffer event queue\n");
+        return;
+    }
+
+    // Allocate memory for task params 
+    AudioProcessorParameters *params = pvPortMalloc(sizeof(AudioProcessorParameters));
+    params->dma_queue=dma_ready_queue;
+
+    // Init I2S and calculate buffer size 
+    params->buffer_size = i2s_start(dma_ready_queue);
+
+    // Start task 
+    xTaskCreate(audio_processor_task, "AUDIO_PROCESSOR", 10*configMINIMAL_STACK_SIZE, params, 1, NULL);
 }
