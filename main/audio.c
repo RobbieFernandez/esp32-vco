@@ -19,6 +19,9 @@
 
 #define LOG_TAG "audio"
 
+static AudioProcessorParameters task_params;
+static I2SHandlerContext i2s_ctx;
+
 bool i2s_sent_handler(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx) {
     I2SHandlerContext *context = (I2SHandlerContext*)user_ctx;
 
@@ -103,19 +106,21 @@ size_t i2s_start(QueueHandle_t dma_ready_queue) {
 
     // Setup I2S callback 
     ESP_LOGI(LOG_TAG, "Register I2S callback\n");
-    I2SHandlerContext handler_ctx = {.event_queue=dma_ready_queue};
+    i2s_ctx.event_queue=dma_ready_queue;
     i2s_event_callbacks_t cb = {.on_sent=i2s_sent_handler};
-    ESP_ERROR_CHECK(i2s_channel_register_event_callback(tx_handle, &cb, &handler_ctx));
+    ESP_ERROR_CHECK(i2s_channel_register_event_callback(tx_handle, &cb, &i2s_ctx));
 
     // Start I2S
     ESP_LOGI(LOG_TAG, "Enable I2S\n");
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
 
     // Return buffer size 
-    return chan_cfg.dma_frame_num * std_cfg.slot_cfg.slot_mode * std_cfg.slot_cfg.slot_bit_width / 8;
+    return chan_cfg.dma_frame_num * std_cfg.slot_cfg.slot_mode * std_cfg.slot_cfg.data_bit_width / 8;
 }
 
 void audio_processor_task(void *params) {
+    ESP_LOGI(LOG_TAG, "Begin audio processing");
     AudioProcessorParameters *input = (AudioProcessorParameters *)params;
 
     // Buffer for next samples to send 
@@ -125,15 +130,18 @@ void audio_processor_task(void *params) {
         // Generate next buffer
         fill_next_buffer(&input->pa, sample_buffer, input->buffer_size);
 
-        // Wait for next DMA buffer to be ready. 
+        // Wait for next DMA buffer to be ready.
+        bool buf_filled = false;
         AudioBufferReadyEvent event;
-        if (xQueueReceive(input->dma_queue, &event, ( TickType_t ) 10) == pdPASS) {
-            // Sample buffer should always match DMA buffer size. 
-            // Otherwise something is misconfigured. 
-            assert(event.buf_size == input->buffer_size);
-            memcpy(event.dma_buf, sample_buffer, input->buffer_size);
-        } else {
-            ESP_LOGE(LOG_TAG, "Error receiving from queue\n");
+        while (!buf_filled) {
+            if (xQueueReceive(input->dma_queue, &event, ( TickType_t ) 10) == pdTRUE) {
+                // Sample buffer should always match DMA buffer size. 
+                // Otherwise something is misconfigured. 
+                assert(event.buf_size == input->buffer_size);
+                memcpy(event.dma_buf, sample_buffer, input->buffer_size);
+                buf_filled = true;
+                ESP_LOGI(LOG_TAG, "DMA transfer completed");
+            }
         }
     }
 }
@@ -142,17 +150,16 @@ void audio_processor_start() {
     // Create queue for ISR to communicate back to task once the next DMA buffer is ready to be filled. 
     QueueHandle_t dma_ready_queue = xQueueCreate(QUEUE_SIZE, sizeof(AudioBufferReadyEvent));
     if (dma_ready_queue == NULL) {
-        ESP_LOGE(LOG_TAG, "Failed creating audio buffer event queue\n");
+        ESP_LOGE(LOG_TAG, "Failed creating audio buffer event queue");
         return;
     }
 
-    // Allocate memory for task params 
-    AudioProcessorParameters *params = pvPortMalloc(sizeof(AudioProcessorParameters));
-    params->dma_queue=dma_ready_queue;
+    // Set up task params 
+    task_params.dma_queue=dma_ready_queue;
 
     // Init I2S and calculate buffer size 
-    params->buffer_size = i2s_start(dma_ready_queue);
+    task_params.buffer_size = i2s_start(dma_ready_queue);
 
     // Start task 
-    xTaskCreate(audio_processor_task, "AUDIO_PROCESSOR", 10*configMINIMAL_STACK_SIZE, params, 1, NULL);
+    xTaskCreate(audio_processor_task, "AUDIO_PROCESSOR", 10*configMINIMAL_STACK_SIZE, &task_params, 1, NULL);
 }

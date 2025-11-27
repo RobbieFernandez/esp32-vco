@@ -22,8 +22,9 @@
 #define LOG_TAG "input"
 
 // Global input state that the task will update 
-InputState GLOBAL_INPUT_STATE;
-SemaphoreHandle_t GLOBAL_INPUT_MUTEX;
+static SemaphoreHandle_t input_mutex = NULL;
+static InputState input_state;
+static InputProcessorParameters task_params;
 
 void ring_buffer_push(RingBuffer *ring_buf, int16_t data) {
     ring_buf->data[ring_buf->current_index] = data;
@@ -163,9 +164,9 @@ void input_processing_task(void *parameters) {
         ESP_LOGD(LOG_TAG, "Read sample: %f V\n", voltage);
 
         // Get the mutex to update global variable 
-        if (xSemaphoreTake(GLOBAL_INPUT_MUTEX, portMAX_DELAY) == pdTRUE) {
-            GLOBAL_INPUT_STATE.frequency_cv = voltage;
-            xSemaphoreGive(GLOBAL_INPUT_MUTEX);
+        if (xSemaphoreTake(input_mutex, portMAX_DELAY) == pdTRUE) {
+            input_state.frequency_cv = voltage;
+            xSemaphoreGive(input_mutex);
         } else {
             ESP_LOGE(LOG_TAG, "failed to take global input mutex while updating parameters\n");
         }
@@ -173,28 +174,32 @@ void input_processing_task(void *parameters) {
 }
 
 void input_processor_start() {
-    InputProcessorParameters *params = pvPortMalloc(sizeof(InputProcessorParameters));
+    input_mutex = xSemaphoreCreateMutex();
+
+    if (input_mutex == NULL) {
+        ESP_LOGE(LOG_TAG, "error creating input mutex");
+    }
 
     // Configure I2C peripheral
-    ESP_ERROR_CHECK(init_input_processor_params(params));
+    ESP_ERROR_CHECK(init_input_processor_params(&task_params));
 
     // Probe for device presence 
-    ESP_ERROR_CHECK(i2c_master_probe(params->bus_handle, ADC_ADDR, 5000));
+    ESP_ERROR_CHECK(i2c_master_probe(task_params.bus_handle, ADC_ADDR, 5000));
 
     // Send config to ADC device 
-    configure_adc(params->device_handle);
+    configure_adc(task_params.device_handle);
 
     // Launch task  
-    xTaskCreate(input_processing_task, "INPUT_PROCESSOR", 10*configMINIMAL_STACK_SIZE, params, 1, NULL);
+    xTaskCreate(input_processing_task, "INPUT_PROCESSOR", 10*configMINIMAL_STACK_SIZE, &task_params, 1, NULL);
 }
 
 esp_err_t get_input_state(InputState *out) {
-    if (xSemaphoreTake(GLOBAL_INPUT_MUTEX, portMAX_DELAY) == pdTRUE) {
-        memcpy(out, &GLOBAL_INPUT_STATE, sizeof(InputState));
-        xSemaphoreGive(GLOBAL_INPUT_MUTEX);
+    if (xSemaphoreTake(input_mutex, portMAX_DELAY) == pdTRUE) {
+        memcpy(out, &input_state, sizeof(InputState));
+        xSemaphoreGive(input_mutex);
         return true;
     }
     
-    ESP_LOGE(LOG_TAG, "failed to take global input mutex while reading parameters\n");
+    ESP_LOGE(LOG_TAG, "failed to take global input mutex while reading parameters");
     return false;
 }

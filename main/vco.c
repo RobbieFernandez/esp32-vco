@@ -8,6 +8,6 @@
 void app_main(void) {
     ESP_LOGI(LOG_TAG, "Starting\n");
 
-    audio_processor_start();
     input_processor_start();
+    audio_processor_start();
 }
